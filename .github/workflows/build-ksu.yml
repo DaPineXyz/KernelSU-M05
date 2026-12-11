@@ -36,16 +36,24 @@ jobs:
         run: |
           rustup target add aarch64-linux-android
 
-      - name: Fetch android15-6.6 GKI kernel source & headers
+      - name: Fetch android15-6.6 GKI kernel source
         run: |
-          HOST="https://googlesource.com"
-          REPO="kernel/common"
-          git clone --depth=1 -b android15-6.6 "https://${HOST}/${REPO}" kernel-src
-          ln -s "$GITHUB_WORKSPACE/kernel" "$GITHUB_WORKSPACE/kernel-src/drivers/kernelsu"
+          git clone --depth=1 -b android15-6.6 \
+            https://android.googlesource.com/kernel/common kernel-src
+          # .scmversion must exist before the first make so no git suffix is appended
+          touch kernel-src/.scmversion
+          # copy instead of symlink: external module builds (M=) handle symlinks badly
+          cp -r "$GITHUB_WORKSPACE/kernel" kernel-src/drivers/kernelsu
 
       - name: Configure GKI with SCS=n, CFI=n, and exact vermagic
         working-directory: kernel-src
         run: |
+          # Force exact Samsung release string (6.6.82-android15-8-abM055FXXS9CZH5-4k)
+          sed -i 's/^VERSION = .*/VERSION = 6/' Makefile
+          sed -i 's/^PATCHLEVEL = .*/PATCHLEVEL = 6/' Makefile
+          sed -i 's/^SUBLEVEL = .*/SUBLEVEL = 82/' Makefile
+          sed -i 's/^EXTRAVERSION =.*/EXTRAVERSION = -android15-8-abM055FXXS9CZH5-4k/' Makefile
+
           make ARCH=arm64 LLVM=1 LLVM_IAS=1 gki_defconfig
 
           ./scripts/config --file .config \
@@ -55,29 +63,34 @@ jobs:
             -d MODVERSIONS \
             -d MODULE_SIG \
             -d MODULE_SIG_FORCE \
-            -m KSU
-
-          # Force exact Samsung vermagic string (6.6.82-android15-8-abM055FXXS9CZH5-4k)
-          sed -i 's/^VERSION = .*/VERSION = 6/' Makefile
-          sed -i 's/^PATCHLEVEL = .*/PATCHLEVEL = 6/' Makefile
-          sed -i 's/^SUBLEVEL = .*/SUBLEVEL = 82/' Makefile
-          sed -i 's/^EXTRAVERSION =.*/EXTRAVERSION = -android15-8-abM055FXXS9CZH5-4k/' Makefile
-          sed -i 's/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION=""/' .config
-          touch .scmversion
+            -d LOCALVERSION_AUTO \
+            --set-str LOCALVERSION ""
 
           make ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
           make ARCH=arm64 LLVM=1 LLVM_IAS=1 modules_prepare
 
+          echo "Kernel release: $(cat include/config/kernel.release)"
+
       - name: Build kernelsu.ko (LKM)
         working-directory: kernel-src
         run: |
-          make ARCH=arm64 LLVM=1 LLVM_IAS=1 M=drivers/kernelsu KSU_LKM=1 modules -j$(nproc)
+          # KSU is not in the kernel's Kconfig tree, so pass CONFIG_KSU=m on the command line
+          make ARCH=arm64 LLVM=1 LLVM_IAS=1 M="$PWD/drivers/kernelsu" \
+            CONFIG_KSU=m KSU_LKM=1 modules -j"$(nproc)"
           llvm-strip --strip-debug drivers/kernelsu/kernelsu.ko
 
-          # Verify zero KCFI brk checks and check vermagic
+          # Verify zero KCFI brk checks
           BRK_COUNT=$(llvm-objdump -d drivers/kernelsu/kernelsu.ko | grep -cE 'brk\s+#0x822' || true)
           echo "KCFI brk count (must be 0): $BRK_COUNT"
+
+          # Verify vermagic matches the expected release string
           modinfo drivers/kernelsu/kernelsu.ko
+          VERMAGIC=$(modinfo -F vermagic drivers/kernelsu/kernelsu.ko)
+          echo "vermagic: $VERMAGIC"
+          case "$VERMAGIC" in
+            "${{ inputs.localversion }} "*) echo "vermagic OK" ;;
+            *) echo "::error::vermagic mismatch (expected ${{ inputs.localversion }})"; exit 1 ;;
+          esac
 
       - name: Build matching ksud (aarch64)
         working-directory: userspace/ksud
