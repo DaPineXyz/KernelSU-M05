@@ -3,33 +3,30 @@ name: Build Samsung KernelSU LKM (M055FXXS9CZH5)
 on:
   workflow_dispatch:
     inputs:
-      ksu_repo:
-        description: 'Samsung KernelSU fork URL'
-        required: true
-        default: 'https://github.com'
-      ksu_branch:
-        description: 'Branch or tag'
-        required: true
-        default: 'main'
       localversion:
         description: 'Exact kernel release string'
         required: true
         default: '6.6.82-android15-8-abM055FXXS9CZH5-4k'
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y bc bison build-essential ccache curl flex git \
-            libelf-dev libssl-dev llvm lld python3 rsync wget zip zstd
+            libelf-dev libssl-dev llvm lld python3 rsync wget zip zstd kmod
 
       - name: Install Rust toolchain (for ksud)
         run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://rustup.rs | sh -s -- -y
-          source "$HOME/.cargo/env"
           rustup target add aarch64-linux-android
 
       - name: Download Android Clang r510928 & NDK
@@ -42,12 +39,8 @@ jobs:
 
       - name: Fetch android15-6.6 GKI kernel source & headers
         run: |
-          git clone --depth=1 -b android15-6.6 https://android.googlesource.com/kernel/common kernel-src
-
-      - name: Clone Samsung KernelSU fork
-        run: |
-          git clone --depth=1 -b "${{ github.event.inputs.ksu_branch }}" "${{ github.event.inputs.ksu_repo }}" KernelSU
-          ln -s "$PWD/KernelSU/kernel" "$PWD/kernel-src/drivers/kernelsu"
+          git clone --depth=1 -b android15-6.6 https://googlesource.com kernel-src
+          ln -s "$GITHUB_WORKSPACE/kernel" "$GITHUB_WORKSPACE/kernel-src/drivers/kernelsu"
 
       - name: Configure GKI with SCS=n, CFI=n, and exact vermagic
         working-directory: kernel-src
@@ -62,38 +55,39 @@ jobs:
             -d MODVERSIONS \
             -d MODULE_SIG \
             -d MODULE_SIG_FORCE \
-            -e KSU \
             -m KSU
 
-          # Force exact Samsung vermagic string
-          sed -i 's/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION="-android15-8-abM055FXXS9CZH5-4k"/' .config
-          make ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
-          echo "6.6.82-android15-8-abM055FXXS9CZH5-4k" > .scmversion
+          # Force exact Samsung vermagic string (6.6.82-android15-8-abM055FXXS9CZH5-4k)
+          sed -i 's/^VERSION = .*/VERSION = 6/' Makefile
+          sed -i 's/^PATCHLEVEL = .*/PATCHLEVEL = 6/' Makefile
+          sed -i 's/^SUBLEVEL = .*/SUBLEVEL = 82/' Makefile
+          sed -i 's/^EXTRAVERSION =.*/EXTRAVERSION = -android15-8-abM055FXXS9CZH5-4k/' Makefile
+          sed -i 's/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION=""/' .config
+          touch .scmversion
 
+          make ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
           make ARCH=arm64 LLVM=1 LLVM_IAS=1 modules_prepare
 
       - name: Build kernelsu.ko (LKM)
         working-directory: kernel-src
         run: |
           export PATH="$GITHUB_WORKSPACE/toolchain/bin:$PATH"
-          make ARCH=arm64 LLVM=1 LLVM_IAS=1 M=drivers/kernelsu modules -j$(nproc)
+          make ARCH=arm64 LLVM=1 LLVM_IAS=1 M=drivers/kernelsu KSU_LKM=1 modules -j$(nproc)
           llvm-strip --strip-debug drivers/kernelsu/kernelsu.ko
 
-          # Verify zero KCFI brk checks and verify vermagic
+          # Verify zero KCFI brk checks and check vermagic
           BRK_COUNT=$(llvm-objdump -d drivers/kernelsu/kernelsu.ko | grep -cE 'brk\s+#0x822' || true)
           echo "KCFI brk count (must be 0): $BRK_COUNT"
           modinfo drivers/kernelsu/kernelsu.ko
 
       - name: Build matching ksud (aarch64)
-        working-directory: KernelSU/userspace/ksud
+        working-directory: userspace/ksud
         run: |
-          source "$HOME/.cargo/env"
           NDK_BIN=$(find "$GITHUB_WORKSPACE/ndk" -type d -path "*/toolchains/llvm/prebuilt/linux-x86_64/bin" | head -n 1)
           export PATH="$NDK_BIN:$PATH"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="aarch64-linux-android34-clang"
           export CC_aarch64_linux_android="aarch64-linux-android34-clang"
 
-          # Embed our freshly built kernelsu.ko if ksud embeds it at compile time
           mkdir -p bin/aarch64
           cp "$GITHUB_WORKSPACE/kernel-src/drivers/kernelsu/kernelsu.ko" bin/aarch64/kernelsu.ko || true
           cargo build --release --target aarch64-linux-android
@@ -102,7 +96,7 @@ jobs:
         run: |
           mkdir -p out
           cp kernel-src/drivers/kernelsu/kernelsu.ko out/
-          cp KernelSU/userspace/ksud/target/aarch64-linux-android/release/ksud out/
+          cp userspace/ksud/target/aarch64-linux-android/release/ksud out/
 
       - name: Upload kernelsu.ko and ksud
         uses: actions/upload-artifact@v4
