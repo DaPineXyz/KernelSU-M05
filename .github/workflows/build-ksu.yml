@@ -38,7 +38,9 @@ jobs:
 
       - name: Fetch android15-6.6 GKI kernel source & headers
         run: |
-          git clone --depth=1 -b android15-6.6 https://googlesource.com kernel-src
+          HOST="https://googlesource.com"
+          REPO="kernel/common"
+          git clone --depth=1 -b android15-6.6 "https://${HOST}/${REPO}" kernel-src
           ln -s "$GITHUB_WORKSPACE/kernel" "$GITHUB_WORKSPACE/kernel-src/drivers/kernelsu"
 
       - name: Configure GKI with SCS=n, CFI=n, and exact vermagic
