@@ -44,6 +44,10 @@ jobs:
           touch kernel-src/.scmversion
           # copy instead of symlink: external module builds (M=) handle symlinks badly
           cp -r "$GITHUB_WORKSPACE/kernel" kernel-src/drivers/kernelsu
+          # the repo keeps shared headers (e.g. uapi/app_profile.h) in a sibling
+          # top-level uapi/ folder, not inside kernel/ — it must land next to
+          # core/, compat/, feature/, policy/ or #include "uapi/..." fails
+          cp -r "$GITHUB_WORKSPACE/uapi" kernel-src/drivers/kernelsu/uapi
 
       - name: Configure GKI with SCS=n, CFI=n, and exact vermagic
         working-directory: kernel-src
